@@ -129,7 +129,7 @@ class TopicCheck(BaseModel):
 
 _guard_agent = Agent(
     name="Topic guardrail",
-    model=MODEL,
+    model=LLM,
     instructions=(
         "Decide whether the user's message is about food, cooking, calories, diet, "
         "or nutrition (greetings and follow-ups to such a conversation are fine). "
