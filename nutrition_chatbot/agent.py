@@ -20,7 +20,20 @@ from agents.mcp import MCPServerStreamableHttp
 from pydantic import BaseModel
 
 ROOT = Path(__file__).parent.parent
-MODEL = os.getenv("OPENAI_DEFAULT_MODEL", "gpt-5-nano")
+from openai import AsyncOpenAI
+from agents import OpenAIChatCompletionsModel, set_tracing_disabled
+
+if os.getenv("GEMINI_API_KEY"):
+    set_tracing_disabled(True)  # tracing needs an OpenAI key, so turn it off
+    LLM = OpenAIChatCompletionsModel(
+        model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+        openai_client=AsyncOpenAI(
+            api_key=os.environ["GEMINI_API_KEY"],
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
+    )
+else:
+    LLM = os.getenv("OPENAI_DEFAULT_MODEL", "gpt-5-nano")
 
 # ---------- Data access (Chroma first, CSV keyword fallback) ----------
 _calorie_col = _qna_col = None
