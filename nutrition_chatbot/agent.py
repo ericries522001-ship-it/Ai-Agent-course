@@ -169,7 +169,7 @@ seeing a professional.
 
 nutrition_agent = Agent(
     name="Nutrition Assistant",
-    model=MODEL,
+    model=LLM,
     instructions=INSTRUCTIONS.format(
         web_line=(
             "- Exa web search: use it to find a meal's typical ingredients when unsure."
