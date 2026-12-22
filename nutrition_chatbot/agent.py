@@ -1,8 +1,10 @@
 """Nutrition agent: calorie RAG + nutrition Q&A RAG + optional web search + topic guardrail.
 
 Reuses the data and Chroma DB already in this repo (../chroma, ../data).
+Uses Gemini (OpenAI-compatible endpoint) when GEMINI_API_KEY is set, otherwise OpenAI.
 """
 import csv
+import logging
 import os
 import re
 from pathlib import Path
@@ -10,21 +12,28 @@ from pathlib import Path
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    OpenAIChatCompletionsModel,
     RunContextWrapper,
     Runner,
     TResponseInputItem,
     function_tool,
     input_guardrail,
+    set_tracing_disabled,
 )
 from agents.mcp import MCPServerStreamableHttp
-from pydantic import BaseModel
+from openai import AsyncOpenAI
+
+# Keep API keys out of the logs (Exa's key is part of its request URL).
+for _name in ("httpx", "httpcore", "mcp"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
+# Tracing uploads to OpenAI and needs an OpenAI key, so always turn it off.
+set_tracing_disabled(True)
 
 ROOT = Path(__file__).parent.parent
-from openai import AsyncOpenAI
-from agents import OpenAIChatCompletionsModel, set_tracing_disabled
 
+# ---------- LLM provider: Gemini first, OpenAI as fallback ----------
 if os.getenv("GEMINI_API_KEY"):
-    set_tracing_disabled(True)  # tracing needs an OpenAI key, so turn it off
     LLM = OpenAIChatCompletionsModel(
         model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
         openai_client=AsyncOpenAI(
@@ -32,8 +41,15 @@ if os.getenv("GEMINI_API_KEY"):
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
         ),
     )
+    print("LLM provider: Gemini", flush=True)
+elif os.getenv("OPENAI_API_KEY"):
+    LLM = os.getenv("OPENAI_DEFAULT_MODEL", "gpt-4o-mini")
+    print(f"LLM provider: OpenAI ({LLM})", flush=True)
 else:
-    LLM = os.getenv("OPENAI_DEFAULT_MODEL", "gpt-5-nano")
+    raise RuntimeError(
+        "No API key found. Set GEMINI_API_KEY (recommended) or OPENAI_API_KEY "
+        "in your .env file or in Render's Environment tab."
+    )
 
 # ---------- Data access (Chroma first, CSV keyword fallback) ----------
 _calorie_col = _qna_col = None
@@ -103,7 +119,11 @@ def nutrition_qa_tool(question: str, max_results: int = 3) -> str:
     """
     if _qna_col is None:
         return "The nutrition Q&A knowledge base is not available."
-    res = _qna_col.query(query_texts=[question], n_results=max_results)
+    try:
+        res = _qna_col.query(query_texts=[question], n_results=max_results)
+    except Exception as e:
+        print(f"[warn] Q&A query failed: {e}")
+        return "The nutrition Q&A knowledge base is not available right now."
     docs = res["documents"][0]
     return "\n\n---\n\n".join(docs) if docs else "No relevant Q&A found."
 
@@ -123,19 +143,15 @@ exa_mcp = (
 )
 
 # ---------- Guardrail: stay on food/nutrition ----------
-class TopicCheck(BaseModel):
-    is_food_or_nutrition: bool
-
-
+# Plain-text YES/NO answer (no structured output), which works on every provider.
 _guard_agent = Agent(
     name="Topic guardrail",
     model=LLM,
     instructions=(
         "Decide whether the user's message is about food, cooking, calories, diet, "
-        "or nutrition (greetings and follow-ups to such a conversation are fine). "
-        "Set is_food_or_nutrition to false for anything else."
+        "or nutrition. Greetings, thanks and follow-up questions in a food/nutrition "
+        "conversation count as YES. Reply with exactly one word: YES or NO."
     ),
-    output_type=TopicCheck,
 )
 
 
@@ -143,11 +159,14 @@ _guard_agent = Agent(
 async def nutrition_topic_guardrail(
     ctx: RunContextWrapper[None], agent: Agent, input: str | list[TResponseInputItem]
 ) -> GuardrailFunctionOutput:
-    result = await Runner.run(_guard_agent, input, context=ctx.context)
-    return GuardrailFunctionOutput(
-        output_info=result.final_output,
-        tripwire_triggered=not result.final_output.is_food_or_nutrition,
-    )
+    try:
+        result = await Runner.run(_guard_agent, input, context=ctx.context)
+        answer = str(result.final_output).strip().upper()
+        off_topic = answer.startswith("NO")
+    except Exception as e:  # if the check itself fails, let the main agent answer
+        print(f"[warn] Guardrail check failed: {type(e).__name__}: {e}", flush=True)
+        off_topic = False
+    return GuardrailFunctionOutput(output_info=None, tripwire_triggered=off_topic)
 
 
 # ---------- Main agent ----------
